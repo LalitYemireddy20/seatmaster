@@ -1,11 +1,10 @@
-// SeatMaster seating algorithm (simple version).
+// SeatMaster seating algorithm:
 // The classroom is a grid of desks: `rows` x `cols`. Row 0 is the front.
-// Approach: "shuffle and retry".
-//   1. Put locked students in their seats.
-//   2. Put front-row students in random front-row seats.
-//   3. Put everyone else in random remaining seats.
-//   4. If any keep-apart pair ended up next to each other, start over.
-
+// Approach: randomized backtracking.
+//   - Shuffle so every run gives a different chart.
+//   - Place students one at a time, most constrained first.
+//   - If a student has no valid seat left, undo the previous choice and try that student's next option ("backtrack").
+// Unlike shuffle-and-retry, this always finds a valid chart if one exists.
 
 export type Seat = { row: number; col: number };
 
@@ -29,32 +28,30 @@ export type SeatingResult =
   | { ok: true; chart: SeatingChart }
   | { ok: false; error: string };
 
-const MAX_ATTEMPTS = 1000;
-
-// Fisher–Yates shuffle: unbiased random order, returns a new array
-export function shuffle<T>(items: T[]): T[] {
+// Fisher–Yates shuffle: unbiased random order, returns a new array.
+export function shuffle<T>(items: T[], random: () => number = Math.random): T[] {
   const a = [...items];
   for (let i = a.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
+    const j = Math.floor(random() * (i + 1));
     [a[i], a[j]] = [a[j], a[i]];
   }
   return a;
 }
 
-// Two seats are "next to each other" if they touch left/right or front/back
+// Two seats are "next to each other" if they touch left/right or front/back.
 export function areNeighbors(a: Seat, b: Seat): boolean {
   return Math.abs(a.row - b.row) + Math.abs(a.col - b.col) === 1;
 }
 
-export function generateSeating(input: SeatingInput): SeatingResult {
+export function generateSeating(
+  input: SeatingInput,
+  random: () => number = Math.random,
+): SeatingResult {
   const { rows, cols } = input;
   const c = input.constraints ?? {};
   const students = input.students.map((s) => s.trim()).filter(Boolean);
-  const keepApart = c.keepApart ?? [];
-  const frontRow = c.frontRow ?? [];
-  const locked = c.locked ?? [];
 
-  // 1. Validate input so errors are clear to the teacher 
+  //  1. Validate input so errors are clear to the teacher 
   if (rows < 1 || cols < 1) return { ok: false, error: "Rows and columns must be at least 1." };
   if (new Set(students).size !== students.length)
     return { ok: false, error: "Student names must be unique." };
@@ -62,54 +59,82 @@ export function generateSeating(input: SeatingInput): SeatingResult {
     return { ok: false, error: `${students.length} students but only ${rows * cols} desks.` };
 
   const known = new Set(students);
-  const named = [...keepApart.flat(), ...frontRow, ...locked.map((l) => l.student)];
+  const named = [
+    ...(c.keepApart ?? []).flat(),
+    ...(c.frontRow ?? []),
+    ...(c.locked ?? []).map((l) => l.student),
+  ];
   const unknown = named.find((n) => !known.has(n));
   if (unknown) return { ok: false, error: `"${unknown}" is in a constraint but not in the class list.` };
 
-  for (const l of locked) {
+  //  2. Build lookup tables for fast checks 
+  // apart.get("Ana") = set of students Ana must not sit next to
+  const apart = new Map<string, Set<string>>();
+  for (const [a, b] of c.keepApart ?? []) {
+    if (!apart.has(a)) apart.set(a, new Set());
+    if (!apart.has(b)) apart.set(b, new Set());
+    apart.get(a)!.add(b);
+    apart.get(b)!.add(a);
+  }
+  const front = new Set(c.frontRow ?? []);
+  const lockedSeat = new Map<string, Seat>();
+  for (const l of c.locked ?? []) {
     if (l.row < 0 || l.row >= rows || l.col < 0 || l.col >= cols)
       return { ok: false, error: `${l.student} is locked to a seat outside the room.` };
+    lockedSeat.set(l.student, { row: l.row, col: l.col });
   }
 
-  const lockedNames = new Set(locked.map((l) => l.student));
-  const frontNames = frontRow.filter((s) => !lockedNames.has(s));
-  const others = students.filter((s) => !lockedNames.has(s) && !frontNames.includes(s));
+  const allSeats: Seat[] = [];
+  for (let r = 0; r < rows; r++) for (let col = 0; col < cols; col++) allSeats.push({ row: r, col });
 
-  //  2. Try random charts until one follows every rule 
-  for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
-    const chart: SeatingChart = Array.from({ length: rows }, () => Array(cols).fill(null));
-    const seatOf = new Map<string, Seat>();
-    const sit = (student: string, seat: Seat) => {
-      chart[seat.row][seat.col] = student;
+  //  3. Order students: most constrained first 
+  const difficulty = (s: string) =>
+    (lockedSeat.has(s) ? 1000 : 0) + (front.has(s) ? 100 : 0) + (apart.get(s)?.size ?? 0);
+  const order = shuffle(students, random).sort((a, b) => difficulty(b) - difficulty(a));
+
+  //  4. Backtracking search 
+  const chart: SeatingChart = Array.from({ length: rows }, () => Array(cols).fill(null));
+  const seatOf = new Map<string, Seat>();
+  let steps = 0;
+  const MAX_STEPS = 200_000; // safety valve so impossible inputs can't freeze the server
+
+  // Which seats can the student take right now
+  function candidates(student: string): Seat[] {
+    const locked = lockedSeat.get(student);
+    const pool = locked ? [locked] : shuffle(allSeats, random);
+    return pool.filter((seat) => {
+      if (chart[seat.row][seat.col] !== null) return false; // taken
+      if (front.has(student) && seat.row !== 0) return false; // must be front
+      for (const other of apart.get(student) ?? []) {
+        const theirs = seatOf.get(other);
+        if (theirs && areNeighbors(seat, theirs)) return false; // too close
+      }
+      return true;
+    });
+  }
+
+  function place(i: number): boolean {
+    if (i === order.length) return true; // everyone seated
+    if (++steps > MAX_STEPS) return false;
+    const student = order[i];
+    for (const seat of candidates(student)) {
+      chart[seat.row][seat.col] = student; // try it
       seatOf.set(student, seat);
-    };
-    const isFree = (seat: Seat) => chart[seat.row][seat.col] === null;
-
-    // a. Locked students go exactly where the teacher said
-    for (const l of locked) sit(l.student, { row: l.row, col: l.col });
-
-    // b. Front-row students take random free seats in row 0
-    const frontSeats = shuffle(
-      Array.from({ length: cols }, (_, col) => ({ row: 0, col })).filter(isFree),
-    );
-    if (frontSeats.length < frontNames.length)
-      return { ok: false, error: "Not enough front-row desks for the front-row students." };
-    shuffle(frontNames).forEach((s, i) => sit(s, frontSeats[i]));
-
-    // c. Everyone else takes random free seats anywhere
-    const allSeats: Seat[] = [];
-    for (let r = 0; r < rows; r++) for (let col = 0; col < cols; col++) allSeats.push({ row: r, col });
-    const freeSeats = shuffle(allSeats.filter(isFree));
-    shuffle(others).forEach((s, i) => sit(s, freeSeats[i]));
-
-    // d. Check keep-apart rules. If all pass, we're done.
-    const broken = keepApart.some(([a, b]) => areNeighbors(seatOf.get(a)!, seatOf.get(b)!));
-    if (!broken) return { ok: true, chart };
-    // Otherwise loop and try a fresh random chart.
+      if (place(i + 1)) return true;
+      chart[seat.row][seat.col] = null; // didn't work out: undo
+      seatOf.delete(student);
+    }
+    return false; // no seat works, so the caller tries its next option
   }
 
-  return {
-    ok: false,
-    error: `Couldn't find a valid chart in ${MAX_ATTEMPTS} tries. Try loosening some constraints.`,
-  };
+  if (!place(0)) {
+    return {
+      ok: false,
+      error:
+        steps > MAX_STEPS
+          ? "Couldn't find a valid chart in time. Try loosening some constraints."
+          : "No seating chart satisfies all the constraints. Try removing one.",
+    };
+  }
+  return { ok: true, chart };
 }
